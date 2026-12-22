@@ -21,8 +21,7 @@ Metadata:
         Parameters:
           - UseNatGateway
           - NatInstanceBpaExclusion
-          - ImageIdX86
-          - ImageIdArm64
+          - ImageId
       - Label:
           default: Logging
         Parameters:
@@ -62,13 +61,8 @@ Parameters:
     Default: 'true'
     AllowedValues: ['true', 'false']
 
-  ImageIdX86:
-    Description: AL2023 x86_64 AMI for NAT instances
-    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
-    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
-
-  ImageIdArm64:
-    Description: AL2023 arm64 AMI for NAT instances
+  ImageId:
+    Description: AL2023 arm64 AMI for NAT instances (Graviton only)
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
 
@@ -242,15 +236,15 @@ Resources:
               - !Cidr [!Select [0, !GetAtt VPC.Ipv6CidrBlocks], 6, 64]
             - !Ref AWS::NoValue
           AssignIpv6AddressOnCreation: !If [HasIpv6, true, !Ref AWS::NoValue]
-          Tags:
-            # Ref orders the subnet after the IPv6 block association.
-            - !If
-              - HasIpv6
+          # Ref orders the subnet after the IPv6 block association.
+          Tags: !If
+            - HasIpv6
+            - - Key: Name
+                Value: !Sub ${AWS::StackName}-public-${Letter}
               - Key: Ipv6CidrBlockAssociation
                 Value: !Ref Ipv6CidrBlock
-              - !Ref AWS::NoValue
-            - Key: Name
-              Value: !Sub ${AWS::StackName}-public-${Letter}
+            - - Key: Name
+                Value: !Sub ${AWS::StackName}-public-${Letter}
 
       PublicSubnet${Letter}RouteTableAssociation:
         Type: AWS::EC2::SubnetRouteTableAssociation
@@ -294,15 +288,15 @@ Resources:
               - !Cidr [!Select [0, !GetAtt VPC.Ipv6CidrBlocks], 6, 64]
             - !Ref AWS::NoValue
           AssignIpv6AddressOnCreation: !If [HasIpv6, true, !Ref AWS::NoValue]
-          Tags:
-            # Ref orders the subnet after the IPv6 block association.
-            - !If
-              - HasIpv6
+          # Ref orders the subnet after the IPv6 block association.
+          Tags: !If
+            - HasIpv6
+            - - Key: Name
+                Value: !Sub ${AWS::StackName}-private-${Letter}
               - Key: Ipv6CidrBlockAssociation
                 Value: !Ref Ipv6CidrBlock
-              - !Ref AWS::NoValue
-            - Key: Name
-              Value: !Sub ${AWS::StackName}-private-${Letter}
+            - - Key: Name
+                Value: !Sub ${AWS::StackName}-private-${Letter}
 
       PrivateSubnet${Letter}RouteTableAssociation:
         Type: AWS::EC2::SubnetRouteTableAssociation
@@ -469,142 +463,137 @@ Resources:
       Roles:
         - !Ref InstanceRole
 
-  Fn::ForEach::LaunchTemplate:
-    - Arch
-    - [X86, Arm64]
-    - LaunchTemplate${Arch}:
-        Type: AWS::EC2::LaunchTemplate
-        Condition: HasNatInstance
-        Properties:
-          LaunchTemplateData:
-            ImageId: !Ref
-              Fn::Sub: ImageId${Arch}
-            IamInstanceProfile:
-              Arn: !GetAtt InstanceProfile.Arn
-            MetadataOptions:
-              HttpEndpoint: enabled
-              HttpTokens: required
-              HttpPutResponseHopLimit: 1
-            BlockDeviceMappings:
-              - DeviceName: /dev/xvda
-                Ebs:
-                  Encrypted: true
-                  VolumeType: gp3
-                  DeleteOnTermination: true
-            NetworkInterfaces:
-              - DeviceIndex: 0
-                AssociatePublicIpAddress: true
-                Groups:
-                  - !Ref NatSecurityGroup
-            TagSpecifications:
-              - ResourceType: instance
-                Tags:
-                  - Key: Name
-                    Value: !Sub ${AWS::StackName}-nat
-              - ResourceType: volume
-                Tags:
-                  - Key: Name
-                    Value: !Sub ${AWS::StackName}-nat
-            UserData:
-              Fn::Base64: !Sub |
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Condition: HasNatInstance
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref ImageId
+        IamInstanceProfile:
+          Arn: !GetAtt InstanceProfile.Arn
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              Encrypted: true
+              VolumeType: gp3
+              DeleteOnTermination: true
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: true
+            Groups:
+              - !Ref NatSecurityGroup
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub ${AWS::StackName}-nat
+          - ResourceType: volume
+            Tags:
+              - Key: Name
+                Value: !Sub ${AWS::StackName}-nat
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            # nano has 0.5 GiB. Swap keeps dnf (cfn-init, SSM patching) from OOM.
+            if [ ! -f /swapfile ]; then
+              fallocate -l 1G /swapfile && chmod 600 /swapfile && mkswap /swapfile
+              echo '/swapfile none swap defaults 0 0' >> /etc/fstab
+            fi
+            swapon -a
+            /opt/aws/bin/cfn-init -v --stack ${AWS::StackName} --resource LaunchTemplate --region ${AWS::Region}
+            /opt/aws/bin/cfn-signal -e $? '${UserDataHandle}'
+    Metadata:
+      AWS::CloudFormation::Init:
+        config:
+          packages:
+            yum:
+              iptables-services: []
+          files:
+            /etc/sysctl.d/custom-ip-forwarding.conf:
+              content: |
+                net.ipv4.ip_forward=1
+              mode: '000644'
+              owner: root
+              group: root
+            # Run at boot and every minute. Each NAT owns the route of its own AZ
+            # and takes over the route of another AZ while that route is a blackhole.
+            /usr/local/bin/nat-routes.sh:
+              mode: '000755'
+              owner: root
+              group: root
+              content: !Sub |
                 #!/bin/bash
-                # nano has 0.5 GiB. Swap keeps dnf (cfn-init, SSM patching) from OOM.
-                if [ ! -f /swapfile ]; then
-                  fallocate -l 1G /swapfile && chmod 600 /swapfile && mkswap /swapfile
-                  echo '/swapfile none swap defaults 0 0' >> /etc/fstab
-                fi
-                swapon -a
-                /opt/aws/bin/cfn-init -v --stack ${AWS::StackName} --resource LaunchTemplateX86 --region ${AWS::Region}
-                /opt/aws/bin/cfn-signal -e $? '${UserDataHandle}'
-        # cfn-init reads this from LaunchTemplateX86 on both architectures.
-        Metadata:
-          AWS::CloudFormation::Init:
-            config:
-              packages:
-                yum:
-                  iptables-services: []
-              files:
-                /etc/sysctl.d/custom-ip-forwarding.conf:
-                  content: |
-                    net.ipv4.ip_forward=1
-                  mode: '000644'
-                  owner: root
-                  group: root
-                # Run at boot and every minute. Each NAT owns the route of its own AZ
-                # and takes over the route of another AZ while that route is a blackhole.
-                /usr/local/bin/nat-routes.sh:
-                  mode: '000755'
-                  owner: root
-                  group: root
-                  content: !Sub |
-                    #!/bin/bash
-                    set -u
-                    region=${AWS::Region}
-                    imds=http://169.254.169.254/latest
-                    token=$(curl -sf -X PUT $imds/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300') || exit 1
-                    instance=$(curl -sf -H "X-aws-ec2-metadata-token: $token" $imds/meta-data/instance-id) || exit 1
-                    az=$(curl -sf -H "X-aws-ec2-metadata-token: $token" $imds/meta-data/placement/availability-zone) || exit 1
-                    rc=0
+                set -u
+                region=${AWS::Region}
+                imds=http://169.254.169.254/latest
+                token=$(curl -sf -X PUT $imds/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300') || exit 1
+                instance=$(curl -sf -H "X-aws-ec2-metadata-token: $token" $imds/meta-data/instance-id) || exit 1
+                az=$(curl -sf -H "X-aws-ec2-metadata-token: $token" $imds/meta-data/placement/availability-zone) || exit 1
+                rc=0
 
-                    set_route() {
-                      aws ec2 replace-route --region $region --route-table-id "$1" \
-                        --destination-cidr-block 0.0.0.0/0 --instance-id $instance 2>/dev/null ||
-                      aws ec2 create-route --region $region --route-table-id "$1" \
-                        --destination-cidr-block 0.0.0.0/0 --instance-id $instance >/dev/null ||
-                      { echo "FAIL $1"; rc=1; return; }
-                      echo "OK $1 -> $instance"
-                    }
+                set_route() {
+                  aws ec2 replace-route --region $region --route-table-id "$1" \
+                    --destination-cidr-block 0.0.0.0/0 --instance-id $instance 2>/dev/null ||
+                  aws ec2 create-route --region $region --route-table-id "$1" \
+                    --destination-cidr-block 0.0.0.0/0 --instance-id $instance >/dev/null ||
+                  { echo "FAIL $1"; rc=1; return; }
+                  echo "OK $1 -> $instance"
+                }
 
-                    for pair in ${PrivateSubnetA.AvailabilityZone}=${PrivateRouteTableA} \
-                                ${PrivateSubnetB.AvailabilityZone}=${PrivateRouteTableB} \
-                                ${PrivateSubnetC.AvailabilityZone}=${PrivateRouteTableC}; do
-                      table_az=${!pair%%=*}
-                      table=${!pair#*=}
-                      read -r state target < <(aws ec2 describe-route-tables --region $region \
-                        --route-table-ids $table --output text \
-                        --query "RouteTables[0].Routes[?DestinationCidrBlock=='0.0.0.0/0'] | [0].[State,InstanceId]")
-                      if [[ $table_az == "$az" ]]; then
-                        [[ $state == active && $target == "$instance" ]] || set_route $table
-                      else
-                        [[ $state == active ]] || set_route $table
-                      fi
-                    done
-                    exit $rc
-                /etc/systemd/system/nat-routes.service:
-                  content: |
-                    [Unit]
-                    Description=Point private route tables at this NAT instance
-                    After=network-online.target
-                    [Service]
-                    Type=oneshot
-                    ExecStart=/usr/local/bin/nat-routes.sh
-                /etc/systemd/system/nat-routes.timer:
-                  content: |
-                    [Unit]
-                    Description=Check NAT routes every minute
-                    [Timer]
-                    OnBootSec=1min
-                    OnUnitActiveSec=1min
-                    [Install]
-                    WantedBy=timers.target
-              commands:
-                00_iptables:
-                  command: |
-                    net=$(ip -o link show | sed -rn '/^[0-9]+: en/{s/.: ([^:]*):.*/\1/p}')
-                    systemctl enable --now iptables
-                    sysctl -p /etc/sysctl.d/custom-ip-forwarding.conf
-                    /sbin/iptables -t nat -A POSTROUTING -o $net -j MASQUERADE
-                    /sbin/iptables -F FORWARD
-                    service iptables save
-                01_no_source_dest_check:
-                  command: !Sub |
-                    token=$(curl -sf -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
-                    instance=$(curl -sf -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/instance-id)
-                    aws ec2 modify-instance-attribute --region ${AWS::Region} --instance-id $instance --no-source-dest-check
-                02_routes:
-                  command: /usr/local/bin/nat-routes.sh
-                03_timer:
-                  command: systemctl daemon-reload && systemctl enable --now nat-routes.timer
+                for pair in ${PrivateSubnetA.AvailabilityZone}=${PrivateRouteTableA} \
+                            ${PrivateSubnetB.AvailabilityZone}=${PrivateRouteTableB} \
+                            ${PrivateSubnetC.AvailabilityZone}=${PrivateRouteTableC}; do
+                  table_az=${!pair%%=*}
+                  table=${!pair#*=}
+                  read -r state target < <(aws ec2 describe-route-tables --region $region \
+                    --route-table-ids $table --output text \
+                    --query "RouteTables[0].Routes[?DestinationCidrBlock=='0.0.0.0/0'] | [0].[State,InstanceId]")
+                  if [[ $table_az == "$az" ]]; then
+                    [[ $state == active && $target == "$instance" ]] || set_route $table
+                  else
+                    [[ $state == active ]] || set_route $table
+                  fi
+                done
+                exit $rc
+            /etc/systemd/system/nat-routes.service:
+              content: |
+                [Unit]
+                Description=Point private route tables at this NAT instance
+                After=network-online.target
+                [Service]
+                Type=oneshot
+                ExecStart=/usr/local/bin/nat-routes.sh
+            /etc/systemd/system/nat-routes.timer:
+              content: |
+                [Unit]
+                Description=Check NAT routes every minute
+                [Timer]
+                OnBootSec=1min
+                OnUnitActiveSec=1min
+                [Install]
+                WantedBy=timers.target
+          commands:
+            00_iptables:
+              command: |
+                net=$(ip -o link show | sed -rn '/^[0-9]+: en/{s/.: ([^:]*):.*/\1/p}')
+                systemctl enable --now iptables
+                sysctl -p /etc/sysctl.d/custom-ip-forwarding.conf
+                /sbin/iptables -t nat -A POSTROUTING -o $net -j MASQUERADE
+                /sbin/iptables -F FORWARD
+                service iptables save
+            01_no_source_dest_check:
+              command: !Sub |
+                token=$(curl -sf -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
+                instance=$(curl -sf -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/instance-id)
+                aws ec2 modify-instance-attribute --region ${AWS::Region} --instance-id $instance --no-source-dest-check
+            02_routes:
+              command: /usr/local/bin/nat-routes.sh
+            03_timer:
+              command: systemctl daemon-reload && systemctl enable --now nat-routes.timer
 
   Fn::ForEach::Instance:
     - Letter
@@ -626,39 +615,35 @@ Resources:
         Condition: HasNatInstance
         Properties:
           ExcessCapacityTerminationPolicy: termination
+          # Graviton only. t4g.micro is a fallback when t4g.nano Spot capacity is short.
           LaunchTemplateConfigs:
             - LaunchTemplateSpecification:
-                LaunchTemplateId: !Ref LaunchTemplateX86
-                Version: !GetAtt LaunchTemplateX86.LatestVersionNumber
-              Overrides:
-                - InstanceType: t3a.nano
-                  SubnetId: !Ref
-                    Fn::Sub: PublicSubnet${Letter}
-                - InstanceType: t3.nano
-                  SubnetId: !Ref
-                    Fn::Sub: PublicSubnet${Letter}
-            - LaunchTemplateSpecification:
-                LaunchTemplateId: !Ref LaunchTemplateArm64
-                Version: !GetAtt LaunchTemplateArm64.LatestVersionNumber
+                LaunchTemplateId: !Ref LaunchTemplate
+                Version: !GetAtt LaunchTemplate.LatestVersionNumber
               Overrides:
                 - InstanceType: t4g.nano
+                  Priority: 1
+                  SubnetId: !Ref
+                    Fn::Sub: PublicSubnet${Letter}
+                - InstanceType: t4g.micro
+                  Priority: 2
                   SubnetId: !Ref
                     Fn::Sub: PublicSubnet${Letter}
           # Ref orders the fleet after the BPA exclusion of its subnet.
           TagSpecifications:
             - ResourceType: fleet
-              Tags:
-                - Key: Name
-                  Value: !Sub ${AWS::StackName}-nat-${Letter}
-                - !If
-                  - HasBpaExclusion
+              Tags: !If
+                - HasBpaExclusion
+                - - Key: Name
+                    Value: !Sub ${AWS::StackName}-nat-${Letter}
                   - Key: BpaExclusion
                     Value: !Ref
                       Fn::Sub: PublicSubnet${Letter}BpaExclusion
-                  - !Ref AWS::NoValue
+                - - Key: Name
+                    Value: !Sub ${AWS::StackName}-nat-${Letter}
           ReplaceUnhealthyInstances: true
           SpotOptions:
-            AllocationStrategy: price-capacity-optimized
+            AllocationStrategy: capacity-optimized-prioritized
             MaintenanceStrategies:
               CapacityRebalance:
                 ReplacementStrategy: launch-before-terminate
@@ -676,9 +661,7 @@ Resources:
   WaitUserData:
     Type: AWS::CloudFormation::WaitCondition
     Condition: HasNatInstance
-    DependsOn:
-      - LaunchTemplateX86
-      - LaunchTemplateArm64
+    DependsOn: LaunchTemplate
     Properties:
       Handle: !Ref UserDataHandle
       Timeout: 600

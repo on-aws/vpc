@@ -46,7 +46,7 @@ aws cloudformation deploy \
 | `EnableIpv6` | `false` | Amazon-provided /56. Private subnets use an egress-only gateway |
 | `UseNatGateway` | `false` | `true` = managed NAT Gateway per AZ |
 | `NatInstanceBpaExclusion` | `true` | NAT instances only. See VPC Block Public Access below |
-| `ImageIdX86`, `ImageIdArm64` | latest AL2023 | NAT instance AMIs |
+| `ImageId` | latest AL2023 arm64 | NAT instance AMI (Graviton only) |
 | `LogRetentionInDays` | `30` | Flow log retention |
 | `LogKmsKeyArn` | empty | Optional KMS key for flow logs |
 
@@ -72,7 +72,7 @@ Example: `!Split [',', !ImportValue vpc-PrivateSubnets]`.
 
 | | NAT instance (default) | NAT Gateway |
 |---|---|---|
-| Cost | Spot `t4g.nano` / `t3a.nano` / `t3.nano`, a few USD per month per AZ | About 32 USD per month per AZ plus data processing |
+| Cost | Spot `t4g.nano` (fallback `t4g.micro`), a few USD per month per AZ | About 32 USD per month per AZ plus data processing |
 | Ports | TCP 80 and 443 only | All |
 | Failover | Another AZ's NAT takes over within a minute | Managed |
 | Bandwidth | Burstable, small | Up to 100 Gbps |
@@ -81,7 +81,8 @@ Use NAT instances for dev and test. Use `UseNatGateway=true` for production.
 
 ### How NAT instances work
 
-- Each AZ has an EC2 Fleet that keeps one Spot instance running.
+- Each AZ has an EC2 Fleet that keeps one Graviton (arm64) Spot instance
+  running: `t4g.nano` first, `t4g.micro` when nano capacity is short.
 - On boot, `cfn-init` turns on IP forwarding and masquerading, turns off the
   source/destination check, and installs `/usr/local/bin/nat-routes.sh`.
 - A systemd timer runs `nat-routes.sh` every minute. Each NAT owns the default
