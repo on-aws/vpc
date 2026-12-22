@@ -10,7 +10,6 @@ It creates a VPC over 3 Availability Zones with:
   a Graviton Spot NAT instance
 - free S3 and DynamoDB gateway endpoints on the private route tables
 - VPC flow logs to CloudWatch Logs
-- optional IPv6 with an egress-only internet gateway for the private subnets
 
 ```
                  Internet
@@ -43,7 +42,6 @@ aws cloudformation deploy \
 |---|---|---|
 | `VpcCidr` | `10.192.0.0/17` | Six subnets are carved from it: public A, B, C, then private A, B, C |
 | `SubnetCidrBits` | `12` | Host bits per subnet. `12` = /20 |
-| `EnableIpv6` | `false` | Amazon-provided /56. Private subnets use an egress-only gateway |
 | `NatInstanceBpaExclusion` | `true` | NAT instances only. See VPC Block Public Access below |
 | `ImageId` | latest AL2023 arm64 | NAT instance AMI (Graviton only) |
 | `LogRetentionInDays` | `30` | Flow log retention |
