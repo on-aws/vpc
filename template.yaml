@@ -19,7 +19,6 @@ Metadata:
       - Label:
           default: NAT
         Parameters:
-          - UseNatGateway
           - NatInstanceBpaExclusion
           - ImageId
       - Label:
@@ -49,14 +48,8 @@ Parameters:
     Default: 'false'
     AllowedValues: ['true', 'false']
 
-  UseNatGateway:
-    Description: true = one managed NAT Gateway per AZ (about 32 USD/month each plus data). false = one Spot NAT instance per AZ.
-    Type: String
-    Default: 'false'
-    AllowedValues: ['true', 'false']
-
   NatInstanceBpaExclusion:
-    Description: With NAT instances, exclude the public subnets from VPC Block Public Access (allow-bidirectional). Set false if your organization does not allow exclusions.
+    Description: With NAT instances, exclude the public subnets from VPC Block Public Access (allow-bidirectional). Set false only if the account has no Block Public Access, or the NAT instances cannot reach the internet.
     Type: String
     Default: 'true'
     AllowedValues: ['true', 'false']
@@ -80,11 +73,7 @@ Parameters:
 
 Conditions:
   HasIpv6: !Equals [!Ref EnableIpv6, 'true']
-  HasNatGateway: !Equals [!Ref UseNatGateway, 'true']
-  HasNatInstance: !Not [!Condition HasNatGateway]
-  HasBpaExclusion: !And
-    - !Condition HasNatInstance
-    - !Equals [!Ref NatInstanceBpaExclusion, 'true']
+  HasBpaExclusion: !Equals [!Ref NatInstanceBpaExclusion, 'true']
   HasLogKmsKey: !Not [!Equals [!Ref LogKmsKeyArn, '']]
 
 Mappings:
@@ -329,48 +318,10 @@ Resources:
         - !Ref PrivateRouteTableB
         - !Ref PrivateRouteTableC
 
-  # Managed NAT Gateway path (UseNatGateway=true)
-  Fn::ForEach::NatGateway:
-    - Letter
-    - [A, B, C]
-    - NatGatewayEIP${Letter}:
-        Type: AWS::EC2::EIP
-        Condition: HasNatGateway
-        DependsOn: InternetGatewayAttachment
-        Properties:
-          Domain: vpc
-          Tags:
-            - Key: Name
-              Value: !Sub ${AWS::StackName}-nat-${Letter}
-
-      NatGateway${Letter}:
-        Type: AWS::EC2::NatGateway
-        Condition: HasNatGateway
-        Properties:
-          AllocationId: !GetAtt
-            - !Sub NatGatewayEIP${Letter}
-            - AllocationId
-          SubnetId: !Ref
-            Fn::Sub: PublicSubnet${Letter}
-          Tags:
-            - Key: Name
-              Value: !Sub ${AWS::StackName}-nat-${Letter}
-
-      PrivateRoute${Letter}:
-        Type: AWS::EC2::Route
-        Condition: HasNatGateway
-        Properties:
-          RouteTableId: !Ref
-            Fn::Sub: PrivateRouteTable${Letter}
-          DestinationCidrBlock: 0.0.0.0/0
-          NatGatewayId: !Ref
-            Fn::Sub: NatGateway${Letter}
-
-  # Spot NAT instance path (UseNatGateway=false)
+  # Spot NAT instance per AZ
   # Only HTTP and HTTPS are forwarded. Add rules here for other outbound ports.
   NatSecurityGroup:
     Type: AWS::EC2::SecurityGroup
-    Condition: HasNatInstance
     Properties:
       GroupDescription: Group for NAT Instance
       VpcId: !Ref VPC
@@ -414,7 +365,6 @@ Resources:
 
   InstanceRole:
     Type: AWS::IAM::Role
-    Condition: HasNatInstance
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -457,7 +407,6 @@ Resources:
 
   InstanceProfile:
     Type: AWS::IAM::InstanceProfile
-    Condition: HasNatInstance
     Properties:
       Path: /
       Roles:
@@ -465,7 +414,6 @@ Resources:
 
   LaunchTemplate:
     Type: AWS::EC2::LaunchTemplate
-    Condition: HasNatInstance
     Properties:
       LaunchTemplateData:
         ImageId: !Ref ImageId
@@ -599,7 +547,7 @@ Resources:
     - Letter
     - [A, B, C]
     # VPC Block Public Access (block-ingress) drops replies to public IPs.
-    # NAT Gateways are exempt, NAT instances are not. allow-egress has no
+    # allow-egress has no
     # effect in block-ingress mode, so the public subnets need allow-bidirectional.
     # Security groups still filter inbound traffic.
     - PublicSubnet${Letter}BpaExclusion:
@@ -612,7 +560,6 @@ Resources:
 
       NatInstanceSpotFleet${Letter}:
         Type: AWS::EC2::EC2Fleet
-        Condition: HasNatInstance
         Properties:
           ExcessCapacityTerminationPolicy: termination
           # Graviton only. t4g.micro is a fallback when t4g.nano Spot capacity is short.
@@ -655,12 +602,10 @@ Resources:
 
   UserDataHandle:
     Type: AWS::CloudFormation::WaitConditionHandle
-    Condition: HasNatInstance
 
   # One signal per AZ fleet.
   WaitUserData:
     Type: AWS::CloudFormation::WaitCondition
-    Condition: HasNatInstance
     DependsOn: LaunchTemplate
     Properties:
       Handle: !Ref UserDataHandle
@@ -677,7 +622,6 @@ Outputs:
     Export:
       Name: !Sub ${AWS::StackName}-VpcCidr
   NatSecurityGroup:
-    Condition: HasNatInstance
     Value: !Ref NatSecurityGroup
     Export:
       Name: !Sub ${AWS::StackName}-NatSecurityGroup
