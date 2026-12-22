@@ -1,0 +1,36 @@
+# Fn::ForEach blocks are lists: [identifier, collection, resources].
+let launch_templates = Resources.*[ Type == 'AWS::EC2::LaunchTemplate' ]
+let foreach_launch_templates = Resources[ keys == /^Fn::ForEach/ ][2].*[ Type == 'AWS::EC2::LaunchTemplate' ]
+let flow_logs = Resources.*[ Type == 'AWS::EC2::FlowLog' ]
+let vpcs = Resources.*[ Type == 'AWS::EC2::VPC' ]
+
+rule plain_launch_template_imdsv2 when %launch_templates !empty {
+    %launch_templates.Properties.LaunchTemplateData.MetadataOptions.HttpTokens == 'required'
+    <<Launch templates must require IMDSv2>>
+}
+
+rule vpc_has_flow_log when %vpcs !empty {
+    %flow_logs !empty
+    <<A VPC must have a flow log>>
+}
+
+rule launch_template_imdsv2 when %foreach_launch_templates !empty {
+    %foreach_launch_templates.Properties.LaunchTemplateData.MetadataOptions.HttpTokens == 'required'
+    <<Launch templates must require IMDSv2>>
+}
+
+rule launch_template_ebs_encrypted when %foreach_launch_templates !empty {
+    %foreach_launch_templates.Properties.LaunchTemplateData.BlockDeviceMappings[*].Ebs.Encrypted == true
+    <<Launch template EBS volumes must be encrypted>>
+}
+
+rule iam_no_wildcard_write {
+    Resources.*[ Type == 'AWS::IAM::Role' ].Properties.Policies[*].PolicyDocument.Statement[*] {
+        when Resource == '*' {
+            Action[*] {
+                this == /^[a-z0-9-]+:(Describe|List|Get)/
+                <<Only read actions may use Resource '*'>>
+            }
+        }
+    }
+}

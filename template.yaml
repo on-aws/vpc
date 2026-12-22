@@ -7,46 +7,130 @@ Description: |
   data loss, or costs incurred through the use of this template. It is recommended to review this template
   thoroughly and test in a non-production environment before deploying to production.
 
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Network
+        Parameters:
+          - VpcCidr
+          - SubnetCidrBits
+          - EnableIpv6
+      - Label:
+          default: NAT
+        Parameters:
+          - UseNatGateway
+          - NatInstanceBpaExclusion
+          - ImageIdX86
+          - ImageIdArm64
+      - Label:
+          default: Logging
+        Parameters:
+          - LogRetentionInDays
+          - LogKmsKeyArn
+
 Parameters:
-  ImageId:
-    Description: AL2023
+  VpcCidr:
+    Description: IPv4 CIDR of the VPC. Six subnets are carved from it (3 public, then 3 private).
+    Type: String
+    Default: 10.192.0.0/17
+    AllowedPattern: ^(\d{1,3}\.){3}\d{1,3}/(1[6-9]|2[0-4])$
+    ConstraintDescription: Must be an IPv4 CIDR between /16 and /24.
+
+  SubnetCidrBits:
+    Description: Host bits per subnet (12 = /20, 8 = /24). Six subnets must fit in VpcCidr.
+    Type: Number
+    Default: 12
+    MinValue: 4
+    MaxValue: 14
+
+  EnableIpv6:
+    Description: Add an Amazon-provided IPv6 block. Private subnets reach the internet over IPv6 through an egress-only gateway.
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+
+  UseNatGateway:
+    Description: true = one managed NAT Gateway per AZ (about 32 USD/month each plus data). false = one Spot NAT instance per AZ.
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+
+  NatInstanceBpaExclusion:
+    Description: With NAT instances, exclude the public subnets from VPC Block Public Access (allow-bidirectional). Set false if your organization does not allow exclusions.
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+
+  ImageIdX86:
+    Description: AL2023 x86_64 AMI for NAT instances
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
 
+  ImageIdArm64:
+    Description: AL2023 arm64 AMI for NAT instances
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+
+  LogRetentionInDays:
+    Description: Retention of VPC flow logs
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+
+  LogKmsKeyArn:
+    Description: Optional KMS key ARN to encrypt flow logs. The key policy must allow logs.<region>.amazonaws.com. Leave empty for default encryption.
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|^arn:aws[a-z-]*:kms:[a-z0-9-]+:\d{12}:key/.+$
+
+Conditions:
+  HasIpv6: !Equals [!Ref EnableIpv6, 'true']
+  HasNatGateway: !Equals [!Ref UseNatGateway, 'true']
+  HasNatInstance: !Not [!Condition HasNatGateway]
+  HasBpaExclusion: !And
+    - !Condition HasNatInstance
+    - !Equals [!Ref NatInstanceBpaExclusion, 'true']
+  HasLogKmsKey: !Not [!Equals [!Ref LogKmsKeyArn, '']]
+
 Mappings:
-  Configuration:
-    Spot:
-      MaxPrice: 0.003
-    VPC:
-      CidrBlock: 10.192.0.0/17
-    PublicSubnet:
-      A: 10.192.0.0/20    #10.192.128.0/20
-      B: 10.192.16.0/20   #10.192.144.0/20
-      C: 10.192.32.0/20   #10.192.160.0/20
-    PrivateSubnet:
-      A: 10.192.48.0/20   #10.192.176.0/20
-      B: 10.192.64.0/20   #10.192.192.0/20
-      C: 10.192.80.0/20   #10.192.208.0/20
-    AZ:
-      A: 0
-      B: 1
-      C: 2
-    Logs:
-      RetentionInDays: 30
+  Subnet:
+    A:
+      AZ: 0
+      Public: 0
+      Private: 3
+    B:
+      AZ: 1
+      Public: 1
+      Private: 4
+    C:
+      AZ: 2
+      Public: 2
+      Private: 5
 
 Resources:
   VPC:
     Type: AWS::EC2::VPC
     Properties:
-      CidrBlock: !FindInMap [Configuration, VPC, CidrBlock]
+      CidrBlock: !Ref VpcCidr
       EnableDnsSupport: true
       EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Ref AWS::StackName
+
+  Ipv6CidrBlock:
+    Type: AWS::EC2::VPCCidrBlock
+    Condition: HasIpv6
+    Properties:
+      VpcId: !Ref VPC
+      AmazonProvidedIpv6CidrBlock: true
 
   LogRole:
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
-        Version: 2012-10-17
+        Version: '2012-10-17'
         Statement:
           - Effect: Allow
             Principal:
@@ -54,6 +138,11 @@ Resources:
                 - vpc-flow-logs.amazonaws.com
             Action:
               - sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc-flow-log/*
       Path: /
       Policies:
         - PolicyName: !Sub ${AWS::StackName}-vpc-flow-log
@@ -66,13 +155,14 @@ Resources:
                   - logs:PutLogEvents
                   - logs:DescribeLogGroups
                   - logs:DescribeLogStreams
-                Resource: '*'
+                Resource: !GetAtt LogGroup.Arn
 
   LogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub /on-aws/vpc/log/${VPC}
-      RetentionInDays: !FindInMap [ Configuration, Logs, RetentionInDays ]
+      RetentionInDays: !Ref LogRetentionInDays
+      KmsKeyId: !If [HasLogKmsKey, !Ref LogKmsKeyArn, !Ref AWS::NoValue]
 
   FlowLog:
     Type: AWS::EC2::FlowLog
@@ -82,14 +172,27 @@ Resources:
       ResourceId: !Ref VPC
       ResourceType: VPC
       TrafficType: ALL
+      Tags:
+        - Key: Name
+          Value: !Ref AWS::StackName
 
   InternetGateway:
     Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Ref AWS::StackName
 
   InternetGatewayAttachment:
     Type: AWS::EC2::VPCGatewayAttachment
     Properties:
       InternetGatewayId: !Ref InternetGateway
+      VpcId: !Ref VPC
+
+  EgressOnlyInternetGateway:
+    Type: AWS::EC2::EgressOnlyInternetGateway
+    Condition: HasIpv6
+    Properties:
       VpcId: !Ref VPC
 
   PublicRouteTable:
@@ -98,7 +201,7 @@ Resources:
       VpcId: !Ref VPC
       Tags:
         - Key: Name
-          Value: Public
+          Value: !Sub ${AWS::StackName}-public
 
   PublicRoute:
     Type: AWS::EC2::Route
@@ -108,26 +211,51 @@ Resources:
       DestinationCidrBlock: 0.0.0.0/0
       GatewayId: !Ref InternetGateway
 
+  PublicRouteIpv6:
+    Type: AWS::EC2::Route
+    Condition: HasIpv6
+    DependsOn:
+      - InternetGatewayAttachment
+      - Ipv6CidrBlock
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationIpv6CidrBlock: ::/0
+      GatewayId: !Ref InternetGateway
+
   Fn::ForEach::Subnet:
     - Letter
-    - [ A, B, C ]
+    - [A, B, C]
     - PublicSubnet${Letter}:
         Type: AWS::EC2::Subnet
         Properties:
           VpcId: !Ref VPC
           AvailabilityZone: !Select
-            - !FindInMap [Configuration, AZ, !Ref Letter]
-            - !GetAZs
-          CidrBlock: !FindInMap [Configuration, PublicSubnet, !Ref Letter]
+            - !FindInMap [Subnet, !Ref Letter, AZ]
+            - !GetAZs ''
+          CidrBlock: !Select
+            - !FindInMap [Subnet, !Ref Letter, Public]
+            - !Cidr [!Ref VpcCidr, 6, !Ref SubnetCidrBits]
+          Ipv6CidrBlock: !If
+            - HasIpv6
+            - !Select
+              - !FindInMap [Subnet, !Ref Letter, Public]
+              - !Cidr [!Select [0, !GetAtt VPC.Ipv6CidrBlocks], 6, 64]
+            - !Ref AWS::NoValue
+          AssignIpv6AddressOnCreation: !If [HasIpv6, true, !Ref AWS::NoValue]
           Tags:
+            # Ref orders the subnet after the IPv6 block association.
+            - !If
+              - HasIpv6
+              - Key: Ipv6CidrBlockAssociation
+                Value: !Ref Ipv6CidrBlock
+              - !Ref AWS::NoValue
             - Key: Name
-              Value: !Sub PublicSubnet${Letter}
+              Value: !Sub ${AWS::StackName}-public-${Letter}
 
       PublicSubnet${Letter}RouteTableAssociation:
         Type: AWS::EC2::SubnetRouteTableAssociation
         Properties:
-          RouteTableId: !Ref
-            Fn::Sub: PublicRouteTable
+          RouteTableId: !Ref PublicRouteTable
           SubnetId: !Ref
             Fn::Sub: PublicSubnet${Letter}
 
@@ -137,19 +265,44 @@ Resources:
           VpcId: !Ref VPC
           Tags:
             - Key: Name
-              Value: !Sub Private${Letter}
+              Value: !Sub ${AWS::StackName}-private-${Letter}
+
+      PrivateRouteIpv6${Letter}:
+        Type: AWS::EC2::Route
+        Condition: HasIpv6
+        DependsOn: Ipv6CidrBlock
+        Properties:
+          RouteTableId: !Ref
+            Fn::Sub: PrivateRouteTable${Letter}
+          DestinationIpv6CidrBlock: ::/0
+          EgressOnlyInternetGatewayId: !Ref EgressOnlyInternetGateway
 
       PrivateSubnet${Letter}:
         Type: AWS::EC2::Subnet
         Properties:
           VpcId: !Ref VPC
           AvailabilityZone: !Select
-            - !FindInMap [ Configuration, AZ, !Ref Letter ]
-            - !GetAZs
-          CidrBlock: !FindInMap [ Configuration, PrivateSubnet, !Ref Letter ]
+            - !FindInMap [Subnet, !Ref Letter, AZ]
+            - !GetAZs ''
+          CidrBlock: !Select
+            - !FindInMap [Subnet, !Ref Letter, Private]
+            - !Cidr [!Ref VpcCidr, 6, !Ref SubnetCidrBits]
+          Ipv6CidrBlock: !If
+            - HasIpv6
+            - !Select
+              - !FindInMap [Subnet, !Ref Letter, Private]
+              - !Cidr [!Select [0, !GetAtt VPC.Ipv6CidrBlocks], 6, 64]
+            - !Ref AWS::NoValue
+          AssignIpv6AddressOnCreation: !If [HasIpv6, true, !Ref AWS::NoValue]
           Tags:
+            # Ref orders the subnet after the IPv6 block association.
+            - !If
+              - HasIpv6
+              - Key: Ipv6CidrBlockAssociation
+                Value: !Ref Ipv6CidrBlock
+              - !Ref AWS::NoValue
             - Key: Name
-              Value: !Sub PrivateSubnet${Letter}
+              Value: !Sub ${AWS::StackName}-private-${Letter}
 
       PrivateSubnet${Letter}RouteTableAssociation:
         Type: AWS::EC2::SubnetRouteTableAssociation
@@ -159,8 +312,71 @@ Resources:
           SubnetId: !Ref
             Fn::Sub: PrivateSubnet${Letter}
 
+  # Free gateway endpoints: S3 and DynamoDB traffic skips the NAT.
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        - !Ref PrivateRouteTableA
+        - !Ref PrivateRouteTableB
+        - !Ref PrivateRouteTableC
+
+  DynamoDBEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.dynamodb
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        - !Ref PrivateRouteTableA
+        - !Ref PrivateRouteTableB
+        - !Ref PrivateRouteTableC
+
+  # Managed NAT Gateway path (UseNatGateway=true)
+  Fn::ForEach::NatGateway:
+    - Letter
+    - [A, B, C]
+    - NatGatewayEIP${Letter}:
+        Type: AWS::EC2::EIP
+        Condition: HasNatGateway
+        DependsOn: InternetGatewayAttachment
+        Properties:
+          Domain: vpc
+          Tags:
+            - Key: Name
+              Value: !Sub ${AWS::StackName}-nat-${Letter}
+
+      NatGateway${Letter}:
+        Type: AWS::EC2::NatGateway
+        Condition: HasNatGateway
+        Properties:
+          AllocationId: !GetAtt
+            - !Sub NatGatewayEIP${Letter}
+            - AllocationId
+          SubnetId: !Ref
+            Fn::Sub: PublicSubnet${Letter}
+          Tags:
+            - Key: Name
+              Value: !Sub ${AWS::StackName}-nat-${Letter}
+
+      PrivateRoute${Letter}:
+        Type: AWS::EC2::Route
+        Condition: HasNatGateway
+        Properties:
+          RouteTableId: !Ref
+            Fn::Sub: PrivateRouteTable${Letter}
+          DestinationCidrBlock: 0.0.0.0/0
+          NatGatewayId: !Ref
+            Fn::Sub: NatGateway${Letter}
+
+  # Spot NAT instance path (UseNatGateway=false)
+  # Only HTTP and HTTPS are forwarded. Add rules here for other outbound ports.
   NatSecurityGroup:
     Type: AWS::EC2::SecurityGroup
+    Condition: HasNatInstance
     Properties:
       GroupDescription: Group for NAT Instance
       VpcId: !Ref VPC
@@ -177,36 +393,37 @@ Resources:
         - IpProtocol: tcp
           FromPort: 80
           ToPort: 80
-          CidrIp: !FindInMap [ Configuration, PrivateSubnet, A ]
+          CidrIp: !GetAtt PrivateSubnetA.CidrBlock
         - IpProtocol: tcp
           FromPort: 80
           ToPort: 80
-          CidrIp: !FindInMap [ Configuration, PrivateSubnet, B ]
+          CidrIp: !GetAtt PrivateSubnetB.CidrBlock
         - IpProtocol: tcp
           FromPort: 80
           ToPort: 80
-          CidrIp: !FindInMap [ Configuration, PrivateSubnet, C ]
+          CidrIp: !GetAtt PrivateSubnetC.CidrBlock
         - IpProtocol: tcp
           FromPort: 443
           ToPort: 443
-          CidrIp: !FindInMap [ Configuration, PrivateSubnet, A ]
+          CidrIp: !GetAtt PrivateSubnetA.CidrBlock
         - IpProtocol: tcp
           FromPort: 443
           ToPort: 443
-          CidrIp: !FindInMap [ Configuration, PrivateSubnet, B ]
+          CidrIp: !GetAtt PrivateSubnetB.CidrBlock
         - IpProtocol: tcp
           FromPort: 443
           ToPort: 443
-          CidrIp: !FindInMap [ Configuration, PrivateSubnet, C ]
+          CidrIp: !GetAtt PrivateSubnetC.CidrBlock
       Tags:
         - Key: Name
-          Value: NAT
+          Value: !Sub ${AWS::StackName}-nat
 
   InstanceRole:
     Type: AWS::IAM::Role
+    Condition: HasNatInstance
     Properties:
       AssumeRolePolicyDocument:
-        Version: 2012-10-17
+        Version: '2012-10-17'
         Statement:
           - Action:
               - sts:AssumeRole
@@ -216,186 +433,232 @@ Resources:
             Effect: Allow
       Path: /
       ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
       Policies:
         - PolicyName: !Sub ${AWS::StackName}-nat
           PolicyDocument:
-            Version: 2012-10-17
+            Version: '2012-10-17'
             Statement:
+              # Only NAT instances of this stack (tagged at launch by the launch templates).
               - Effect: Allow
                 Action:
                   - ec2:ModifyInstanceAttribute
-                Resource: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/Name: !Sub ${AWS::StackName}-nat
               - Effect: Allow
                 Action:
                   - ec2:CreateRoute
                   - ec2:ReplaceRoute
                 Resource:
-                  - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:route-table/${PrivateRouteTableA}
-                  - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:route-table/${PrivateRouteTableB}
-                  - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:route-table/${PrivateRouteTableC}
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:route-table/${PrivateRouteTableA}
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:route-table/${PrivateRouteTableB}
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:route-table/${PrivateRouteTableC}
+              # Describe calls do not support resource-level permissions.
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeRouteTables
+                Resource: '*'
 
   InstanceProfile:
     Type: AWS::IAM::InstanceProfile
+    Condition: HasNatInstance
     Properties:
       Path: /
       Roles:
         - !Ref InstanceRole
 
-  LaunchTemplate:
-    Type: AWS::EC2::LaunchTemplate
-    Properties:
-      LaunchTemplateData:
-        ImageId: !Ref ImageId
-        IamInstanceProfile:
-          Arn: !GetAtt InstanceProfile.Arn
-        NetworkInterfaces:
-          - DeviceIndex: 0
-            AssociatePublicIpAddress: true
-            Groups:
-              - !Ref NatSecurityGroup
-        TagSpecifications:
-          - ResourceType: instance
-            Tags:
-              - Key: Name
-                Value: on-aws-nat
-        UserData:
-          Fn::Base64:
-            Fn::Sub: |
-              #!/bin/bash
-              yum update -y
-              yum install -y iptables-services
-              token=$(curl -X PUT "http://169.254.169.254/latest/api/token" \
-                     -H "X-aws-ec2-metadata-token-ttl-seconds: 21600" \
-                     --silent)
-              export instance=`curl -H "X-aws-ec2-metadata-token: $token" -s http://169.254.169.254/latest/meta-data/instance-id`
-              export az=`curl -H "X-aws-ec2-metadata-token: $token" -s http://169.254.169.254/latest/meta-data/placement/availability-zone`
-              /opt/aws/bin/cfn-init -v --stack ${AWS::StackName} --resource LaunchTemplate --region ${AWS::Region}
-              /opt/aws/bin/cfn-signal '${UserDataHandle}'
-    Metadata:
-      AWS::CloudFormation::Init:
-        config:
-          files:
-            /etc/sysctl.d/custom-ip-forwarding.conf:
-              content:
-                 net.ipv4.ip_forward=1
-              mode: 0644
-              owner: root
-              group: root
-          commands:
-            00_iptables:
-              command: |
-                net=$(ip -o link show | sed -rn '/^[0-9]+: en/{s/.: ([^:]*):.*/\1/p}')
-                systemctl enable iptables
-                systemctl start iptables
-                sysctl -p /etc/sysctl.d/custom-ip-forwarding.conf
-                /sbin/iptables -t nat -A POSTROUTING -o $net -j MASQUERADE
-                /sbin/iptables -F FORWARD
-                service iptables save
-            01_no_source_dest_check:
-              command: !Sub |
-                aws ec2 modify-instance-attribute --region ${AWS::Region} \
-                  --instance-id $instance \
-                  --no-source-dest-check
-            02_replace_route_in_table_a:
-              command: !Sub |
-                if [[ $az == '${PrivateSubnetA.AvailabilityZone}' ]]
-                then
-                  aws ec2 create-route --region ${AWS::Region} \
-                    --route-table-id ${PrivateRouteTableA} \
-                    --instance-id $instance \
-                    --destination-cidr-block 0.0.0.0/0
-                  if [ $? -eq 0 ]
-                  then
-                    echo 'OK (route created)'
-                  else
-                    aws ec2 replace-route --region ${AWS::Region} \
-                      --route-table-id ${PrivateRouteTableA} \
-                      --instance-id $instance \
-                      --destination-cidr-block 0.0.0.0/0
-                    if [ $? -eq 0 ]
-                    then
-                      echo 'OK (route replaced)'
-                    else
-                      echo 'FAIL'
-                    fi
-                  fi
+  Fn::ForEach::LaunchTemplate:
+    - Arch
+    - [X86, Arm64]
+    - LaunchTemplate${Arch}:
+        Type: AWS::EC2::LaunchTemplate
+        Condition: HasNatInstance
+        Properties:
+          LaunchTemplateData:
+            ImageId: !Ref
+              Fn::Sub: ImageId${Arch}
+            IamInstanceProfile:
+              Arn: !GetAtt InstanceProfile.Arn
+            MetadataOptions:
+              HttpEndpoint: enabled
+              HttpTokens: required
+              HttpPutResponseHopLimit: 1
+            BlockDeviceMappings:
+              - DeviceName: /dev/xvda
+                Ebs:
+                  Encrypted: true
+                  VolumeType: gp3
+                  DeleteOnTermination: true
+            NetworkInterfaces:
+              - DeviceIndex: 0
+                AssociatePublicIpAddress: true
+                Groups:
+                  - !Ref NatSecurityGroup
+            TagSpecifications:
+              - ResourceType: instance
+                Tags:
+                  - Key: Name
+                    Value: !Sub ${AWS::StackName}-nat
+              - ResourceType: volume
+                Tags:
+                  - Key: Name
+                    Value: !Sub ${AWS::StackName}-nat
+            UserData:
+              Fn::Base64: !Sub |
+                #!/bin/bash
+                # nano has 0.5 GiB. Swap keeps dnf (cfn-init, SSM patching) from OOM.
+                if [ ! -f /swapfile ]; then
+                  fallocate -l 1G /swapfile && chmod 600 /swapfile && mkswap /swapfile
+                  echo '/swapfile none swap defaults 0 0' >> /etc/fstab
                 fi
-            03_replace_route_in_table_b:
-              command: !Sub |
-                if [[ $az == '${PrivateSubnetB.AvailabilityZone}' ]]
-                then
-                  aws ec2 create-route --region ${AWS::Region} \
-                    --route-table-id ${PrivateRouteTableB} \
-                    --instance-id $instance \
-                    --destination-cidr-block 0.0.0.0/0
-                  if [ $? -eq 0 ]
-                  then
-                    echo 'OK (route created)'
-                  else
-                    aws ec2 replace-route --region ${AWS::Region} \
-                      --route-table-id ${PrivateRouteTableB} \
-                      --instance-id $instance \
-                      --destination-cidr-block 0.0.0.0/0
-                    if [ $? -eq 0 ]
-                    then
-                      echo 'OK (route replaced)'
-                    else
-                      echo 'FAIL'
-                    fi
-                  fi
-                fi
-            04_replace_route_in_table_c:
-              command: !Sub |
-                if [[ $az == '${PrivateSubnetC.AvailabilityZone}' ]]
-                then
-                  aws ec2 create-route --region ${AWS::Region} \
-                    --route-table-id ${PrivateRouteTableC} \
-                    --instance-id $instance \
-                    --destination-cidr-block 0.0.0.0/0
-                  if [ $? -eq 0 ]
-                  then
-                    echo 'OK (route created)'
-                  else
-                    aws ec2 replace-route --region ${AWS::Region} \
-                      --route-table-id ${PrivateRouteTableC} \
-                      --instance-id $instance \
-                      --destination-cidr-block 0.0.0.0/0
-                    if [ $? -eq 0 ]
-                    then
-                      echo 'OK (route replaced)'
-                    else
-                      echo 'FAIL'
-                    fi
-                  fi
-                fi
+                swapon -a
+                /opt/aws/bin/cfn-init -v --stack ${AWS::StackName} --resource LaunchTemplateX86 --region ${AWS::Region}
+                /opt/aws/bin/cfn-signal -e $? '${UserDataHandle}'
+        # cfn-init reads this from LaunchTemplateX86 on both architectures.
+        Metadata:
+          AWS::CloudFormation::Init:
+            config:
+              packages:
+                yum:
+                  iptables-services: []
+              files:
+                /etc/sysctl.d/custom-ip-forwarding.conf:
+                  content: |
+                    net.ipv4.ip_forward=1
+                  mode: '000644'
+                  owner: root
+                  group: root
+                # Run at boot and every minute. Each NAT owns the route of its own AZ
+                # and takes over the route of another AZ while that route is a blackhole.
+                /usr/local/bin/nat-routes.sh:
+                  mode: '000755'
+                  owner: root
+                  group: root
+                  content: !Sub |
+                    #!/bin/bash
+                    set -u
+                    region=${AWS::Region}
+                    imds=http://169.254.169.254/latest
+                    token=$(curl -sf -X PUT $imds/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300') || exit 1
+                    instance=$(curl -sf -H "X-aws-ec2-metadata-token: $token" $imds/meta-data/instance-id) || exit 1
+                    az=$(curl -sf -H "X-aws-ec2-metadata-token: $token" $imds/meta-data/placement/availability-zone) || exit 1
+                    rc=0
+
+                    set_route() {
+                      aws ec2 replace-route --region $region --route-table-id "$1" \
+                        --destination-cidr-block 0.0.0.0/0 --instance-id $instance 2>/dev/null ||
+                      aws ec2 create-route --region $region --route-table-id "$1" \
+                        --destination-cidr-block 0.0.0.0/0 --instance-id $instance >/dev/null ||
+                      { echo "FAIL $1"; rc=1; return; }
+                      echo "OK $1 -> $instance"
+                    }
+
+                    for pair in ${PrivateSubnetA.AvailabilityZone}=${PrivateRouteTableA} \
+                                ${PrivateSubnetB.AvailabilityZone}=${PrivateRouteTableB} \
+                                ${PrivateSubnetC.AvailabilityZone}=${PrivateRouteTableC}; do
+                      table_az=${!pair%%=*}
+                      table=${!pair#*=}
+                      read -r state target < <(aws ec2 describe-route-tables --region $region \
+                        --route-table-ids $table --output text \
+                        --query "RouteTables[0].Routes[?DestinationCidrBlock=='0.0.0.0/0'] | [0].[State,InstanceId]")
+                      if [[ $table_az == "$az" ]]; then
+                        [[ $state == active && $target == "$instance" ]] || set_route $table
+                      else
+                        [[ $state == active ]] || set_route $table
+                      fi
+                    done
+                    exit $rc
+                /etc/systemd/system/nat-routes.service:
+                  content: |
+                    [Unit]
+                    Description=Point private route tables at this NAT instance
+                    After=network-online.target
+                    [Service]
+                    Type=oneshot
+                    ExecStart=/usr/local/bin/nat-routes.sh
+                /etc/systemd/system/nat-routes.timer:
+                  content: |
+                    [Unit]
+                    Description=Check NAT routes every minute
+                    [Timer]
+                    OnBootSec=1min
+                    OnUnitActiveSec=1min
+                    [Install]
+                    WantedBy=timers.target
+              commands:
+                00_iptables:
+                  command: |
+                    net=$(ip -o link show | sed -rn '/^[0-9]+: en/{s/.: ([^:]*):.*/\1/p}')
+                    systemctl enable --now iptables
+                    sysctl -p /etc/sysctl.d/custom-ip-forwarding.conf
+                    /sbin/iptables -t nat -A POSTROUTING -o $net -j MASQUERADE
+                    /sbin/iptables -F FORWARD
+                    service iptables save
+                01_no_source_dest_check:
+                  command: !Sub |
+                    token=$(curl -sf -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
+                    instance=$(curl -sf -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/instance-id)
+                    aws ec2 modify-instance-attribute --region ${AWS::Region} --instance-id $instance --no-source-dest-check
+                02_routes:
+                  command: /usr/local/bin/nat-routes.sh
+                03_timer:
+                  command: systemctl daemon-reload && systemctl enable --now nat-routes.timer
 
   Fn::ForEach::Instance:
     - Letter
-    - [ A, B, C ]
-    - NatInstanceSpotFleet${Letter}:
+    - [A, B, C]
+    # VPC Block Public Access (block-ingress) drops replies to public IPs.
+    # NAT Gateways are exempt, NAT instances are not. allow-egress has no
+    # effect in block-ingress mode, so the public subnets need allow-bidirectional.
+    # Security groups still filter inbound traffic.
+    - PublicSubnet${Letter}BpaExclusion:
+        Type: AWS::EC2::VPCBlockPublicAccessExclusion
+        Condition: HasBpaExclusion
+        Properties:
+          InternetGatewayExclusionMode: allow-bidirectional
+          SubnetId: !Ref
+            Fn::Sub: PublicSubnet${Letter}
+
+      NatInstanceSpotFleet${Letter}:
         Type: AWS::EC2::EC2Fleet
-        DependsOn: !Sub PrivateRouteTable${Letter}
+        Condition: HasNatInstance
         Properties:
           ExcessCapacityTerminationPolicy: termination
           LaunchTemplateConfigs:
             - LaunchTemplateSpecification:
-                LaunchTemplateId: !Ref LaunchTemplate
-                Version: !GetAtt LaunchTemplate.LatestVersionNumber
+                LaunchTemplateId: !Ref LaunchTemplateX86
+                Version: !GetAtt LaunchTemplateX86.LatestVersionNumber
               Overrides:
                 - InstanceType: t3a.nano
                   SubnetId: !Ref
                     Fn::Sub: PublicSubnet${Letter}
-            - LaunchTemplateSpecification:
-                LaunchTemplateId: !Ref LaunchTemplate
-                Version: !GetAtt LaunchTemplate.LatestVersionNumber
-              Overrides:
                 - InstanceType: t3.nano
                   SubnetId: !Ref
                     Fn::Sub: PublicSubnet${Letter}
+            - LaunchTemplateSpecification:
+                LaunchTemplateId: !Ref LaunchTemplateArm64
+                Version: !GetAtt LaunchTemplateArm64.LatestVersionNumber
+              Overrides:
+                - InstanceType: t4g.nano
+                  SubnetId: !Ref
+                    Fn::Sub: PublicSubnet${Letter}
+          # Ref orders the fleet after the BPA exclusion of its subnet.
+          TagSpecifications:
+            - ResourceType: fleet
+              Tags:
+                - Key: Name
+                  Value: !Sub ${AWS::StackName}-nat-${Letter}
+                - !If
+                  - HasBpaExclusion
+                  - Key: BpaExclusion
+                    Value: !Ref
+                      Fn::Sub: PublicSubnet${Letter}BpaExclusion
+                  - !Ref AWS::NoValue
           ReplaceUnhealthyInstances: true
           SpotOptions:
-            AllocationStrategy: capacityOptimized
+            AllocationStrategy: price-capacity-optimized
             MaintenanceStrategies:
               CapacityRebalance:
                 ReplacementStrategy: launch-before-terminate
@@ -407,21 +670,43 @@ Resources:
 
   UserDataHandle:
     Type: AWS::CloudFormation::WaitConditionHandle
+    Condition: HasNatInstance
 
+  # One signal per AZ fleet.
   WaitUserData:
     Type: AWS::CloudFormation::WaitCondition
-    DependsOn: LaunchTemplate
+    Condition: HasNatInstance
+    DependsOn:
+      - LaunchTemplateX86
+      - LaunchTemplateArm64
     Properties:
       Handle: !Ref UserDataHandle
       Timeout: 600
-      Count: 2
+      Count: 3
 
 Outputs:
   VPC:
     Value: !Ref VPC
+    Export:
+      Name: !Sub ${AWS::StackName}-VPC
+  VpcCidr:
+    Value: !GetAtt VPC.CidrBlock
+    Export:
+      Name: !Sub ${AWS::StackName}-VpcCidr
   NatSecurityGroup:
+    Condition: HasNatInstance
     Value: !Ref NatSecurityGroup
+    Export:
+      Name: !Sub ${AWS::StackName}-NatSecurityGroup
   PublicSubnets:
     Value: !Sub ${PublicSubnetA},${PublicSubnetB},${PublicSubnetC}
+    Export:
+      Name: !Sub ${AWS::StackName}-PublicSubnets
   PrivateSubnets:
     Value: !Sub ${PrivateSubnetA},${PrivateSubnetB},${PrivateSubnetC}
+    Export:
+      Name: !Sub ${AWS::StackName}-PrivateSubnets
+  PrivateRouteTables:
+    Value: !Sub ${PrivateRouteTableA},${PrivateRouteTableB},${PrivateRouteTableC}
+    Export:
+      Name: !Sub ${AWS::StackName}-PrivateRouteTables
