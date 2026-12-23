@@ -335,6 +335,7 @@ Resources:
               - Effect: Allow
                 Action:
                   - ec2:DescribeRouteTables
+                  - ec2:DescribeInstances
                 Resource: '*'
 
   InstanceProfile:
@@ -413,6 +414,8 @@ Resources:
                 token=$(curl -sf -X PUT $imds/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300') || exit 1
                 instance=$(curl -sf -H "X-aws-ec2-metadata-token: $token" $imds/meta-data/instance-id) || exit 1
                 az=$(curl -sf -H "X-aws-ec2-metadata-token: $token" $imds/meta-data/placement/availability-zone) || exit 1
+                launch=$(aws ec2 describe-instances --region $region --instance-ids $instance \
+                  --output text --query 'Reservations[0].Instances[0].LaunchTime') || exit 1
                 rc=0
 
                 set_route() {
@@ -433,7 +436,16 @@ Resources:
                     --route-table-ids $table --output text \
                     --query "RouteTables[0].Routes[?DestinationCidrBlock=='0.0.0.0/0'] | [0].[State,InstanceId]")
                   if [[ $table_az == "$az" ]]; then
-                    [[ $state == active && $target == "$instance" ]] || set_route $table
+                    [[ $state == active && $target == "$instance" ]] && continue
+                    if [[ $state == active && $target == i-* ]]; then
+                      # During a Spot rebalance two NATs share this AZ for a while.
+                      # The newest one wins, so the old one does not take the route back.
+                      read -r target_az target_launch < <(aws ec2 describe-instances --region $region \
+                        --instance-ids $target --output text \
+                        --query 'Reservations[0].Instances[0].[Placement.AvailabilityZone,LaunchTime]' 2>/dev/null)
+                      [[ $target_az == "$az" && $target_launch > $launch ]] && continue
+                    fi
+                    set_route $table
                   else
                     [[ $state == active ]] || set_route $table
                   fi
