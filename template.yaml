@@ -422,8 +422,16 @@ Resources:
                   aws ec2 replace-route --region $region --route-table-id "$1" \
                     --destination-cidr-block 0.0.0.0/0 --instance-id $instance 2>/dev/null ||
                   aws ec2 create-route --region $region --route-table-id "$1" \
-                    --destination-cidr-block 0.0.0.0/0 --instance-id $instance >/dev/null ||
-                  { echo "FAIL $1"; rc=1; return; }
+                    --destination-cidr-block 0.0.0.0/0 --instance-id $instance >/dev/null || {
+                    # At first boot the NATs race for an empty table. If another one won,
+                    # the route is active and the next timer run settles who owns it.
+                    local now
+                    now=$(aws ec2 describe-route-tables --region $region --route-table-ids "$1" \
+                      --output text \
+                      --query "RouteTables[0].Routes[?DestinationCidrBlock=='0.0.0.0/0'] | [0].State")
+                    if [[ $now == active ]]; then echo "SKIP $1 (taken by another NAT)"; return; fi
+                    echo "FAIL $1"; rc=1; return
+                  }
                   echo "OK $1 -> $instance"
                 }
 
